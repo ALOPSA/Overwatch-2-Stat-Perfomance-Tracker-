@@ -1,0 +1,717 @@
+#6/24/2025, updated values, but there was a rank reset. So scrapping current data and backing up data
+#12/22/2025 changing ocr to only parse thorugh numbers rather then the wholse stat line
+#fIXED VCR, only works for each line so gotta update to make it work for the whole stat line. commented the things out 
+# pro typing version
+# 5/17/26 Fixed ocr logic and fixed a bunch of useless ai code. Should look better.  UI development in python is a very cruel and harsh mistress
+
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import json
+import os
+import datetime
+import re
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from PIL import Image, ImageOps, ImageFilter, ImageEnhance
+import pytesseract
+
+
+pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+
+
+
+# Players list 
+all_players = ["Danylan572", "Mrqdog", "N3rf_gains", "Macicar", "Lourutu", "Sunmoon471", "Vegeta","Jojouigi"]
+
+# Default weights (can be customized)
+role_weights = {
+    "dps": {
+        "elim": 2.0,
+        "assists": 1.5,
+        "deaths": -1.5,
+        "damage": 1/75,
+        "healing": 0,
+        "mitigated": 0
+    },
+    "support": {
+        "elim": 1.5,
+        "assists": 1.7,
+        "deaths": -1.2,
+        "damage": 1/150,
+        "healing": 1/70,
+        "mitigated": 0
+    },
+    "tank": {
+        "elim": 1.3,
+        "assists": 1.4,
+        "deaths": -2.0,
+        "damage": 1/110,
+        "healing": 1/250,
+        "mitigated": 1/100
+    }
+}
+
+# Data file for saving matches
+DATA_FILE = "overwatch_matches.json"
+
+# Load matches or create empty
+if os.path.exists(DATA_FILE):
+    with open(DATA_FILE, "r") as f:
+        matches = json.load(f)
+else:
+    matches = []
+
+# Save matches to file
+def save_matches():
+    with open(DATA_FILE, "w") as f:
+        json.dump(matches, f, indent=2)
+
+
+
+# Calculate performance score for a player given stats and role weights
+def calc_performance(stats, role, mode="5v5"):
+    # Always use role-specific weights regardless of mode
+    w = role_weights.get(role, role_weights["dps"])
+
+    score = (
+        stats['eliminations'] * w['elim'] +
+        stats['assists'] * w['assists'] +
+        stats['damage'] * w['damage'] +
+        stats['healing'] * w['healing'] +
+        stats['mitigated'] * w['mitigated'] +
+        stats['deaths'] * w['deaths']
+    )
+    return score
+
+# Aggregate stats per player across matches
+def aggregate_player_stats(mode="5v5"):
+    player_data = {p: {"eliminations":0,"assists":0,"deaths":0,"damage":0,"healing":0,"mitigated":0,"matches":0,"wins":0,"roles":{}} for p in all_players}
+    for match in matches:
+        if match.get("mode", "5v5") != mode:
+            continue  # skip matches that don't match the selected mode
+        for player, stats in match["players"].items():
+            if player not in all_players:
+                continue
+            role = stats.get("role", "dps")
+            if role not in player_data[player]["roles"]:
+                player_data[player]["roles"][role] = {"eliminations":0,"assists":0,"deaths":0,"damage":0,"healing":0,"mitigated":0,"matches":0}
+            p_role = player_data[player]["roles"][role]
+            # Sum role-specific stats
+            for key in p_role:
+                if key != "matches":
+                    p_role[key] += stats.get(key, 0)
+            p_role["matches"] += 1
+            
+            # Sum overall stats
+            for key in player_data[player]:
+                if key not in ["matches", "wins", "roles"]:
+                    player_data[player][key] += stats.get(key, 0)
+            player_data[player]["matches"] += 1
+            if match.get("win", False):
+                player_data[player]["wins"] += 1
+    return player_data
+
+
+
+def extract_numbers_preserve_order(line):
+    """
+    Extract numbers while preserving order and fixing commas.
+    """
+    raw_numbers = re.findall(r'\d{1,3}(?:,\d{3})*|\d+', line)
+    numbers = []
+    for num in raw_numbers:
+        try:
+            numbers.append(int(num.replace(',', '')))
+        except:
+            pass
+    return numbers
+
+def preprocess_image_for_table(image_path):
+    """Enhanced preprocessing for multi-row stat tables."""
+    img = Image.open(image_path).convert("L")
+    w, h = img.size
+    img = img.resize((w * 2, h * 2), Image.LANCZOS)
+    img = ImageOps.autocontrast(img)
+    img = ImageEnhance.Contrast(img).enhance(2.0)
+    img = img.filter(ImageFilter.SHARPEN)
+    return img
+
+def ocr_full_image(img, seen_signatures, best_rows):
+    """Pass 1: run 3 PSM modes on the whole image."""
+    for psm in [6, 4, 11]:
+        raw_text = pytesseract.image_to_string(img, config=f"--oem 3 --psm {psm}")
+        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        for line in lines:
+            numbers = extract_numbers_preserve_order(line)
+            if len(numbers) >= 6:
+                sig = (numbers[0], numbers[1], numbers[2])
+                if sig not in seen_signatures:
+                    seen_signatures.add(sig)
+                    best_rows.append({
+                        "eliminations": numbers[0],
+                        "assists":       numbers[1],
+                        "deaths":        numbers[2],
+                        "damage":        numbers[3],
+                        "healing":       numbers[4],
+                        "mitigated":     numbers[5],
+                    })
+
+def ocr_horizontal_slices(img, num_rows, seen_signatures, best_rows):
+    """Pass 2: slice image into num_rows horizontal strips and OCR each one."""
+    w, h = img.size
+    slice_h = h // num_rows
+    for i in range(num_rows):
+        top = i * slice_h
+        bottom = top + slice_h if i < num_rows - 1 else h
+        strip = img.crop((0, top, w, bottom))
+        # Add small vertical padding by pasting into a taller canvas
+        padded = Image.new("L", (w, slice_h + 20), color=255)
+        padded.paste(strip, (0, 10))
+        for psm in [7, 6]:
+            raw_text = pytesseract.image_to_string(padded, config=f"--oem 3 --psm {psm}")
+            numbers = extract_numbers_preserve_order(raw_text)
+            if len(numbers) >= 6:
+                sig = (numbers[0], numbers[1], numbers[2])
+                if sig not in seen_signatures:
+                    seen_signatures.add(sig)
+                    best_rows.append({
+                        "eliminations": numbers[0],
+                        "assists":       numbers[1],
+                        "deaths":        numbers[2],
+                        "damage":        numbers[3],
+                        "healing":       numbers[4],
+                        "mitigated":     numbers[5],
+                    })
+                break  # found a valid row for this strip, no need to try next psm
+
+def parse_full_stat_table(image_path, expected_rows=6):
+    img = preprocess_image_for_table(image_path)
+    best_rows = []
+    seen_signatures = set()
+
+    # Pass 1: whole image with multiple PSM modes
+    ocr_full_image(img, seen_signatures, best_rows)
+
+    # Pass 2: if we didn't get all rows, try horizontal slicing
+    if len(best_rows) < expected_rows:
+        ocr_horizontal_slices(img, expected_rows, seen_signatures, best_rows)
+
+    return best_rows
+ocr_queue = []
+current_ocr_index = 0
+
+def upload_full_stat_screenshot():
+    global ocr_queue, current_ocr_index
+
+    path = filedialog.askopenfilename(
+        filetypes=[("Image files", "*.png;*.jpg;*.jpeg")]
+    )
+    if not path:
+        return
+
+    expected = 5 if mode_var.get() == "5v5" else 6
+    ocr_queue = parse_full_stat_table(path, expected_rows=expected)
+    current_ocr_index = 0
+
+    if not ocr_queue:
+        messagebox.showerror("OCR Failed", "No stat rows detected.")
+        return
+
+    messagebox.showinfo(
+        "OCR Ready",
+        f"Mode: {mode_var.get()} | Detected {len(ocr_queue)} of {expected} rows.\nAssign each row to a player."
+    )
+    show_ocr_assign_popup()
+
+
+def show_ocr_assign_popup():
+    """Show a popup for the current OCR row letting the user assign or discard it."""
+    global current_ocr_index
+
+    if current_ocr_index >= len(ocr_queue):
+        messagebox.showinfo("Done", f"All {len(ocr_queue)} rows processed.")
+        return
+
+    row = ocr_queue[current_ocr_index]
+    total = len(ocr_queue)
+
+    popup = tk.Toplevel(root)
+    popup.title(f"Assign Row {current_ocr_index + 1} of {total}")
+    popup.grab_set()
+    popup.resizable(False, False)
+
+    # --- Stats display ---
+    ttk.Label(popup, text=f"Row {current_ocr_index + 1} of {total}",
+              font=("Arial", 10, "bold")).grid(row=0, column=0, columnspan=2, pady=(10, 5))
+
+    stat_labels = [
+        ("Eliminations", row["eliminations"]),
+        ("Assists",       row["assists"]),
+        ("Deaths",        row["deaths"]),
+        ("Damage",        row["damage"]),
+        ("Healing",       row["healing"]),
+        ("Mitigated",     row["mitigated"]),
+    ]
+    for i, (label, value) in enumerate(stat_labels):
+        ttk.Label(popup, text=f"{label}:").grid(row=i+1, column=0, sticky="W", padx=(15, 5), pady=2)
+        ttk.Label(popup, text=str(value), font=("Arial", 9, "bold")).grid(row=i+1, column=1, sticky="W", padx=(0, 15), pady=2)
+
+    # --- Player selector ---
+    ttk.Label(popup, text="Assign to Player:").grid(row=8, column=0, sticky="W", padx=(15, 5), pady=(10, 2))
+    player_var = tk.StringVar(value=all_players[0])
+    player_cb = ttk.Combobox(popup, values=all_players, textvariable=player_var, state="readonly", width=14)
+    player_cb.grid(row=8, column=1, sticky="EW", padx=(0, 15), pady=(10, 2))
+
+    # --- Role selector ---
+    ttk.Label(popup, text="Role:").grid(row=9, column=0, sticky="W", padx=(15, 5), pady=2)
+    role_var = tk.StringVar(value="dps")
+    role_cb = ttk.Combobox(popup, values=["dps", "support", "tank"], textvariable=role_var, state="readonly", width=14)
+    role_cb.grid(row=9, column=1, sticky="EW", padx=(0, 15), pady=2)
+
+    # --- Buttons ---
+    btn_frame = ttk.Frame(popup)
+    btn_frame.grid(row=10, column=0, columnspan=2, pady=10)
+
+    def assign():
+        player = player_var.get()
+        role = role_var.get()
+        # Write stats into the main entry widgets for that player
+        for stat, value in row.items():
+            entry_widgets[player]["stats"][stat].set(str(value))
+        entry_widgets[player]["role"].set(role)
+        entry_widgets[player]["present"].set(True)
+        popup.destroy()
+        # Advance to next row
+        global current_ocr_index
+        current_ocr_index += 1
+        show_ocr_assign_popup()
+
+    def discard():
+        global current_ocr_index
+        current_ocr_index += 1
+        popup.destroy()
+        show_ocr_assign_popup()
+
+    ttk.Button(btn_frame, text="✅ Assign", command=assign).grid(row=0, column=0, padx=8)
+    ttk.Button(btn_frame, text="🗑 Discard", command=discard).grid(row=0, column=1, padx=8)
+
+# -------------------
+# GUI code starts here
+# -------------------
+
+root = tk.Tk()
+
+ICON_PATH = os.path.join(os.path.dirname(__file__), "celtics_shaq.ico")
+root.iconbitmap(ICON_PATH)
+
+root.title("Fraud watch")
+style = ttk.Style()
+style.theme_use('clam')
+
+# Responsive layout
+root.columnconfigure(0, weight=1)
+root.rowconfigure(0, weight=1)
+
+mainframe = ttk.Frame(root, padding=10)
+mainframe.grid(sticky="NSEW")
+mainframe.columnconfigure(0, weight=2)
+
+# Input fields container
+input_container = ttk.Frame(mainframe)
+input_container.grid(row=0, column=0, sticky="NSEW")
+
+input_container.columnconfigure(0, weight=1)
+input_container.rowconfigure(0, weight=1)
+
+# Scrollable frame for player stats entry
+canvas = tk.Canvas(input_container, height=400)
+scrollbar = ttk.Scrollbar(input_container, orient="vertical", command=canvas.yview)
+scroll_frame = ttk.Frame(canvas)
+
+scroll_frame.bind(
+    "<Configure>",
+    lambda e: canvas.configure(
+        scrollregion=canvas.bbox("all")
+    )
+)
+
+canvas.create_window((0,0), window=scroll_frame, anchor="nw")
+canvas.configure(yscrollcommand=scrollbar.set)
+
+canvas.grid(row=0, column=0, sticky="NSEW")
+scrollbar.grid(row=0, column=1, sticky="NSEW")
+
+# Make scroll_frame columns expandable
+scroll_frame.columnconfigure(0, weight=1)
+scroll_frame.columnconfigure(1, weight=1)
+scroll_frame.columnconfigure(2, weight=1)
+
+# Dynamic entry widgets dictionary
+entry_widgets = {}
+
+roles = ["dps", "support", "tank"]
+
+# Create input rows for each player with frame + label (to fix cropping)
+for idx, player in enumerate(all_players):
+    # Use Frame instead of LabelFrame to avoid title cropping
+    frame = ttk.Frame(scroll_frame, relief="groove", borderwidth=2)
+    frame.config(width=220)
+    frame.grid(row=idx // 3, column=idx % 3, padx=5, pady=5, sticky="NSEW")
+    
+    # Player name label at top
+    name_label = ttk.Label(frame, text=player, font=("Arial", 10, "bold"))
+    name_label.grid(row=0, column=0, columnspan=2, sticky="W", padx=5, pady=(5,10))
+    
+    # Make frame columns resizable
+    frame.columnconfigure(0, weight=1)
+    frame.columnconfigure(1, weight=2)
+    
+    # Role selector (combobox)
+    ttk.Label(frame, text="Role").grid(row=1, column=0, sticky="W", padx=(5,2), pady=2)
+    role_var = tk.StringVar(value="dps")
+    role_cb = ttk.Combobox(frame, textvariable=role_var, values=roles, state="readonly", width=8)
+    role_cb.grid(row=1, column=1, sticky="EW", padx=(2,5), pady=2)
+    
+    # Stat entries start from row 2
+    stats = ["eliminations", "assists", "deaths", "damage", "healing", "mitigated"]
+    stat_vars = {}
+    for i, stat in enumerate(stats):
+        ttk.Label(frame, text=stat.capitalize()).grid(row=2 + i, column=0, sticky="W", padx=(5,2), pady=2)
+        sv = tk.StringVar(value="0")
+        ent = ttk.Entry(frame, width=12, textvariable=sv)
+        ent.grid(row=2 + i, column=1, sticky="EW", padx=(2,5), pady=2)
+        stat_vars[stat] = sv
+
+    present_var = tk.BooleanVar(value=True)
+    present_chk = ttk.Checkbutton(frame, text="Present", variable=present_var)
+    present_chk.grid(row=8, column=0, columnspan=2, pady=(4, 2))
+
+    entry_widgets[player] = {
+            "role": role_var,
+            "stats": stat_vars,
+            "present": present_var
+    }
+# Win/Loss selector
+win_var = tk.StringVar(value="Win")
+ttk.Label(mainframe, text="Match Result:").grid(row=1, column=0, sticky="W", pady=(10,0))
+win_cb = ttk.Combobox(mainframe, values=["Win", "Loss"], textvariable=win_var, state="readonly", width=6)
+win_cb.grid(row=1, column=0, sticky="E", pady=(10,0))
+
+# 5v5 or 6v6
+mode_var = tk.StringVar(value="5v5")
+ttk.Label(mainframe, text="Match Mode:").grid(row=1, column=1, sticky="W", pady=(10, 0))
+mode_cb = ttk.Combobox(mainframe, values=["5v5", "6v6"], textvariable=mode_var, state="readonly", width=6)
+mode_cb.grid(row=1, column=1, sticky="E", pady=(10, 0))
+
+
+# Submit match button
+def submit_match():
+    match_entry = {"players": {}, "win": (win_var.get() == "Win"), "mode": mode_var.get()}
+    for player in all_players:
+        if not entry_widgets[player]["present"].get():
+            continue  # Skip player if not present
+
+        try:
+            stats = {stat: int(entry_widgets[player]["stats"][stat].get()) for stat in entry_widgets[player]["stats"]}
+            role = entry_widgets[player]["role"].get()
+        except ValueError:
+            messagebox.showerror("Invalid Input", f"Please enter valid integers for {player}.")
+            return
+
+        # Add player stats and role inside the loop:
+        match_entry["players"][player] = stats
+        match_entry["players"][player]["role"] = role
+
+    matches.append(match_entry)
+    save_matches()
+    messagebox.showinfo("Success", "Match data saved.")
+    
+    # Clear inputs
+    for player in all_players:
+        for stat in entry_widgets[player]["stats"]:
+            entry_widgets[player]["stats"][stat].set("0")
+        entry_widgets[player]["role"].set("dps")
+        entry_widgets[player]["present"].set(True)  # Reset presence checkbox
+
+
+
+submit_btn = ttk.Button(mainframe, text="Submit Match", command=submit_match)
+submit_btn.grid(row=2, column=0, sticky="EW", pady=10)
+
+#---- open view stat
+def open_view_stats_by_role():
+    mode = mode_var.get()
+    player_data = aggregate_player_stats(mode=mode)
+    win = tk.Toplevel(root)
+    win.title("View Stats by Role")
+    win.geometry("900x700")
+
+    notebook = ttk.Notebook(win)
+    notebook.pack(fill="both", expand=True)
+
+    def create_role_tab(role_name):
+        frame = ttk.Frame(notebook)
+        notebook.add(frame, text=role_name.capitalize())
+
+        cols = ("Player", "Perf Score", "K/D", "Win Rate", "Matches")
+        tree = ttk.Treeview(frame, columns=cols, show="headings", height=20)
+        for col in cols:
+            tree.heading(col, text=col)
+            tree.column(col, width=130, anchor="center")
+        tree.pack(fill="both", expand=True)
+
+        for player in all_players:
+            pdata = player_data.get(player, {})
+            rdata = pdata.get("roles", {}).get(role_name, {})
+            if not rdata or rdata.get("matches", 0) == 0:
+                continue
+
+            matches = rdata["matches"]
+            elims = rdata.get("eliminations", 0)
+            deaths = rdata.get("deaths", 1)  # Avoid division by zero
+            wins = pdata.get("wins", 0)
+
+            kd = elims / deaths if deaths > 0 else elims
+            wr = (wins / pdata["matches"]) * 100 if pdata["matches"] > 0 else 0
+
+            avg_stats = {k: rdata[k] / matches for k in rdata if k != "matches"}
+            perf_score = calc_performance(avg_stats, role_name)
+
+            tree.insert("", "end", values=(player, f"{perf_score:.2f}", f"{kd:.2f}", f"{wr:.1f}%", matches))
+
+    for role in ["dps", "support", "tank"]:
+        create_role_tab(role)
+
+view_stats_btn = ttk.Button(mainframe, text="View Stats", command=open_view_stats_by_role)
+view_stats_btn.grid(row=6, column=0, sticky="EW", pady=5)
+
+#---New season---
+def start_new_season():
+    if not matches:
+        messagebox.showinfo("No Data", "No matches to archive.")
+        return
+
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_file = f"backup_season_{timestamp}.json"
+    with open(backup_file, "w") as f:
+        json.dump(matches, f, indent=2)
+
+    matches.clear()
+    save_matches()
+    messagebox.showinfo("New Season", f"Season reset!\nBackup saved as {backup_file}")
+
+
+reset_btn = ttk.Button(mainframe, text="Start New Season", command=start_new_season)
+reset_btn.grid(row=7, column=0, sticky="EW", pady=5)
+
+# ---- Custom Weights Window ----
+def open_weights_window():
+    win = tk.Toplevel(root)
+    win.title("Custom Scoring Weights")
+
+    weight_vars = {}
+    row = 0
+    for role in role_weights:
+        ttk.Label(win, text=role.capitalize(), font=("Arial", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="W", pady=5)
+        row += 1
+        for stat, default_w in role_weights[role].items():
+            ttk.Label(win, text=stat.capitalize()).grid(row=row, column=0, sticky="E")
+            var = tk.DoubleVar(value=default_w)
+            ent = ttk.Entry(win, textvariable=var, width=12)
+            ent.grid(row=row, column=1, sticky="W")
+            weight_vars[(role, stat)] = var
+            row += 1
+
+    def save_weights():
+        for (role, stat), var in weight_vars.items():
+            role_weights[role][stat] = var.get()
+        messagebox.showinfo("Saved", "Weights updated.")
+        win.destroy()
+
+    ttk.Button(win, text="Save", command=save_weights).grid(row=row, column=0, columnspan=2, pady=10)
+
+weights_btn = ttk.Button(mainframe, text="Custom Weights", command=open_weights_window)
+weights_btn.grid(row=3, column=0, sticky="EW", pady=5)
+
+# ---- Player Profiles Window ----
+def open_profiles_window():
+    mode = mode_var.get()
+    player_data = aggregate_player_stats(mode=mode)
+    win = tk.Toplevel(root)
+    win.title("Player Profiles")
+    win.geometry("800x600")
+
+    # Listbox to select player
+    lb = tk.Listbox(win)
+    lb.grid(row=0, column=0, sticky="NS", padx=5, pady=5)
+    for p in all_players:
+        lb.insert(tk.END, p)
+
+    # Text area for stats display
+    txt = tk.Text(win, width=60)
+    txt.grid(row=0, column=1, sticky="NSEW", padx=5, pady=5)
+
+    # Matplotlib figure for performance graph
+    fig, ax = plt.subplots(figsize=(5,4))
+    canvas = FigureCanvasTkAgg(fig, master=win)
+    canvas.get_tk_widget().grid(row=1, column=0, columnspan=2, sticky="NSEW")
+
+    win.grid_rowconfigure(0, weight=1)
+    win.grid_columnconfigure(1, weight=1)
+
+    def show_profile(event=None):
+        selection = lb.curselection()
+        if not selection:
+            return
+        player = lb.get(selection[0])
+        data = player_data.get(player)
+        if not data or data["matches"] == 0:
+            txt.delete("1.0", tk.END)
+            txt.insert(tk.END, f"No data for {player}")
+            ax.clear()
+            canvas.draw()
+            return
+
+        txt.delete("1.0", tk.END)
+        txt.insert(tk.END, f"Player: {player}\n")
+        txt.insert(tk.END, f"Matches Played: {data['matches']}\n")
+        txt.insert(tk.END, f"Wins: {data['wins']} ({(data['wins']/data['matches']*100):.1f}%)\n")
+        txt.insert(tk.END, f"Total Eliminations: {data['eliminations']}\n")
+        txt.insert(tk.END, f"Total Assists: {data['assists']}\n")
+        txt.insert(tk.END, f"Total Deaths: {data['deaths']}\n")
+        txt.insert(tk.END, f"Total Damage: {data['damage']}\n")
+        txt.insert(tk.END, f"Total Healing: {data['healing']}\n")
+        txt.insert(tk.END, f"Total Mitigated: {data['mitigated']}\n\n")
+
+        # Show per role averages and performance score
+        txt.insert(tk.END, "Role breakdown:\n")
+        for role, rdata in data["roles"].items():
+            if rdata["matches"] == 0:
+                continue
+            avg_stats = {k: v / rdata["matches"] for k,v in rdata.items() if k != "matches"}
+            perf = calc_performance(avg_stats, role, mode="5v5")
+            txt.insert(tk.END, f"  {role.capitalize()} - Matches: {rdata['matches']}, Perf: {perf:.2f}\n")
+
+        # Plot performance score over matches (if possible)
+        perf_scores = []
+        for match in matches:
+            pstats = match["players"].get(player)
+            if pstats:
+                mode = match.get("mode", "5v5")
+                perf_scores.append(calc_performance(pstats, role, match.get("type", "5v5")))
+
+
+        ax.clear()
+        if perf_scores:
+            ax.plot(perf_scores, marker="o")
+            ax.set_title(f"Performance Over Last {len(perf_scores)} Matches")
+            ax.set_xlabel("Match Number")
+            ax.set_ylabel("Performance Score")
+        else:
+            ax.text(0.5,0.5,"No data to plot", ha='center', va='center')
+        canvas.draw()
+
+    lb.bind("<<ListboxSelect>>", show_profile)
+    lb.selection_set(0)
+    show_profile()
+
+profile_btn = ttk.Button(mainframe, text="Player Profiles", command=open_profiles_window)
+profile_btn.grid(row=4, column=0, sticky="EW", pady=5)
+
+# ---- Player Comparison Window ----
+def open_comparison_window():
+    mode = mode_var.get()
+    player_data = aggregate_player_stats(mode=mode)
+    win = tk.Toplevel(root)
+    win.title("Player Comparison")
+    win.geometry("600x400")
+
+    ttk.Label(win, text="Select Player 1").grid(row=0, column=0, padx=5, pady=5)
+    ttk.Label(win, text="Select Player 2").grid(row=0, column=1, padx=5, pady=5)
+
+    p1_var = tk.StringVar(value=all_players[0])
+    p2_var = tk.StringVar(value=all_players[1])
+
+    p1_cb = ttk.Combobox(win, values=all_players, textvariable=p1_var, state="readonly")
+    p2_cb = ttk.Combobox(win, values=all_players, textvariable=p2_var, state="readonly")
+    p1_cb.grid(row=1, column=0, padx=5, pady=5)
+    p2_cb.grid(row=1, column=1, padx=5, pady=5)
+
+    txt = tk.Text(win, width=60, height=15)
+    txt.grid(row=2, column=0, columnspan=2, padx=5, pady=5)
+
+    def compare_players():
+        player1 = p1_var.get()
+        player2 = p2_var.get()
+        if player1 == player2:
+            messagebox.showwarning("Warning", "Select two different players.")
+            return
+        data1 = player_data.get(player1)
+        data2 = player_data.get(player2)
+        if not data1 or not data2:
+            messagebox.showerror("Error", "Player data missing.")
+            return
+
+        txt.delete("1.0", tk.END)
+        txt.insert(tk.END, f"Comparison between {player1} and {player2}:\n\n")
+
+        # Basic comparison: matches, wins, average perf
+        def avg_perf(data):
+            total_perf = 0
+            total_matches = 0
+            for role, rdata in data["roles"].items():
+                if rdata["matches"] > 0:
+                    avg_stats = {k: v / rdata["matches"] for k,v in rdata.items() if k != "matches"}
+                    total_perf += calc_performance(avg_stats, role, mode="5v5") * rdata["matches"]
+                    total_matches += rdata["matches"]
+            return total_perf / total_matches if total_matches > 0 else 0
+
+        txt.insert(tk.END, f"{player1} - Matches: {data1['matches']}, Wins: {data1['wins']}, Avg Perf: {avg_perf(data1):.2f}\n")
+        txt.insert(tk.END, f"{player2} - Matches: {data2['matches']}, Wins: {data2['wins']}, Avg Perf: {avg_perf(data2):.2f}\n")
+
+    compare_btn = ttk.Button(win, text="Compare", command=compare_players)
+    compare_btn.grid(row=3, column=0, columnspan=2, pady=10)
+
+comparison_btn = ttk.Button(mainframe, text="Compare Players", command=open_comparison_window)
+comparison_btn.grid(row=5, column=0, sticky="EW", pady=5)
+#------ MVP per role
+def open_role_mvp_window():
+    mode = mode_var.get()
+    player_data = aggregate_player_stats(mode=mode)
+    win = tk.Toplevel(root)
+    win.title("Top Performers by Role")
+    win.geometry("400x500")
+
+    header = tk.Label(win, text="🏆 Role MVPs", font=("Arial", 14, "bold"))
+    header.pack(pady=10)
+
+    display = tk.Text(win, width=40, height=30)
+    display.pack(padx=10, pady=10)
+
+    role_top_scores = {role: [] for role in roles}
+
+    for player, pdata in player_data.items():
+        for role, rstats in pdata["roles"].items():
+            if rstats["matches"] == 0:
+                continue
+            avg_stats = {k: v / rstats["matches"] for k, v in rstats.items() if k != "matches"}
+            perf = calc_performance(avg_stats, role, mode_var.get())
+            role_top_scores[role].append((player, perf))
+
+    for role in roles:
+        display.insert(tk.END, f"{role.capitalize()} MVPs:\n")
+        top3 = sorted(role_top_scores[role], key=lambda x: x[1], reverse=True)[:3]
+        for i, (player, score) in enumerate(top3, start=1):
+            display.insert(tk.END, f"  {i}. {player} — {score:.2f}\n")
+        display.insert(tk.END, "\n")
+mvp_btn = ttk.Button(mainframe, text="Role MVPs", command=open_role_mvp_window)
+mvp_btn.grid(row=8, column=0, sticky="EW", pady=5)
+#--- OCR button to upload full screenshot (all rows at once)
+ocr_multi_btn = ttk.Button(
+    mainframe,
+    text=" Upload Full Stat Screenshot",
+    command=upload_full_stat_screenshot
+)
+ocr_multi_btn.grid(row=3, column=0, sticky="EW", pady=5)
+root.mainloop()
